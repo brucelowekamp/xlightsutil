@@ -1,21 +1,32 @@
 #!/usr/bin/env python3
 """
 Build one master FPP .fseq in which every mini tree plays its own random
-series of segments cut from a pool of per-tree sequences.
+series of segments cut from a pool of per-tree-size sequences.
 
 FPP can only play one sequence at a time on a controller, so to get trees that
 are *not* synchronized we pre-render the whole show: for each tree we pick a
-random sequence from the matching pool (large or small), play a random
-SEGMENT_MIN_S..SEGMENT_MAX_S seconds of it, then pick another, until the show
-length is filled.  Each segment's channels are moved from where the source
-sequence was rendered (SOURCE_START) to that tree's channels on its SRx1, and
-all trees are merged into one sparse v2 fseq.
+random sequence from the pool for its size (large, medium or small), play a
+random SEGMENT_MIN_S..SEGMENT_MAX_S seconds of it, then pick another, until the
+show length is filled.  Each segment's channels are moved to that tree's
+channels on its SRx1, and all trees are merged into one sparse v2 fseq.
+
+Input is one .eseq per sequence and tree size, exported from xLights by
+xlights-scripts/BatchRenderTreeEseq.lua into a folder laid out as:
+
+    eseq/large/<sequence>.eseq
+    eseq/medium/<sequence>.eseq
+    eseq/small/<sequence>.eseq
+
+An .eseq holds only one model's channels, so it doesn't matter where the
+model sits in the xLights layout.  Both xLights eseq flavours are read:
+"FPP Compressed" (a sparse v2 fseq, any frame time) and the old uncompressed
+"ESEQ" (50 ms only).
 
 Usage:
     build_master_fseq.py [--srx1 N] [--minutes M] [--seed S] [-o master.fseq]
-                         [--large-dir DIR] [--small-dir DIR]
+                         [--eseq-dir DIR]
 
-Reading xLights output needs the zstandard module (pip3 install zstandard).
+Reading compressed eseq needs zstd: built in on Python 3.14+, otherwise pip3 install zstandard.
 Without it, only uncompressed / zlib input works and the output is zlib.
 """
 
@@ -31,11 +42,30 @@ import struct
 import sys
 import time
 import zlib
-
+# zstd: Python 3.14+ has it built in (compression.zstd); older Pythons need
+# "pip3 install zstandard".  zstd_compress / zstd_decompress hide the difference.
 try:
-    import zstandard
-except ImportError:  # pragma: no cover - depends on the machine
-    zstandard = None
+    from compression import zstd as _zstd
+    HAVE_ZSTD = True
+
+    def zstd_decompress(raw):
+        return _zstd.decompress(raw)          # handles several frames, unknown sizes
+
+    def zstd_compress(raw):
+        return _zstd.compress(raw, level=ZSTD_LEVEL)   # one complete frame
+except ImportError:
+    try:
+        import zstandard as _zstd
+        HAVE_ZSTD = True
+
+        def zstd_decompress(raw):
+            return _zstd.ZstdDecompressor().stream_reader(
+                io.BytesIO(raw), read_across_frames=True).read()
+
+        def zstd_compress(raw):
+            return _zstd.ZstdCompressor(level=ZSTD_LEVEL).compress(raw)
+    except ImportError:  # pragma: no cover - depends on the machine
+        HAVE_ZSTD = False
 
 # --------------------------------------------------------------------------
 # Configuration.  Channel numbers are 1-based, as shown in xLights and the
@@ -44,14 +74,13 @@ except ImportError:  # pragma: no cover - depends on the machine
 
 FIRST_SRX1_START = 10000          # first channel of SRx1 #1
 SRX1_STRIDE = 20000               # SRx1 #2 starts at 30000, #3 at 50000, ...
-TREES_PER_SRX1 = ["large", "small", "small", "small"]   # order on the SRx1
-TREE_CHANNELS = {"large": 3000, "small": 2500}           # channels reserved per tree
+TREE_SIZES = ["large", "medium", "small"]               # order on the SRx1
+TREE_CHANNELS = {"large": 3000, "medium": 2500, "small": 2500}   # reserved per tree
+# Channels the model actually uses: strands x pixels x 3.  Must match the
+# xLights models (and fppconfig/gen_tree_channels.py).
+MODEL_CHANNELS = {"large": 24 * 38 * 3, "medium": 20 * 26 * 3, "small": 16 * 18 * 3}
 
-# Where the individual tree sequences were rendered in xLights.
-SOURCE_START = {"large": 10000, "small": 13000}
-
-DEFAULT_LARGE_DIR = "sequences/large"
-DEFAULT_SMALL_DIR = "sequences/small"
+DEFAULT_ESEQ_DIR = "eseq"                  # with large/ medium/ small/ inside
 DEFAULT_OUTPUT = "master.fseq"
 DEFAULT_MINUTES = 15.0
 DEFAULT_SRX1_COUNT = 1
@@ -82,7 +111,7 @@ class Tree:
         self.name = name
         self.kind = kind
         self.start = start                    # 1-based first channel
-        self.channels = TREE_CHANNELS[kind]
+        self.channels = MODEL_CHANNELS[kind]  # channels written for this tree
 
     @property
     def start0(self):
@@ -93,14 +122,8 @@ def build_layout(srx1_count):
     trees = []
     for s in range(srx1_count):
         chan = FIRST_SRX1_START + s * SRX1_STRIDE
-        smalls = 0
-        for kind in TREES_PER_SRX1:
-            if kind == "large":
-                name = "srx1-%d-large" % (s + 1)
-            else:
-                smalls += 1
-                name = "srx1-%d-small%d" % (s + 1, smalls)
-            trees.append(Tree(name, kind, chan))
+        for kind in TREE_SIZES:
+            trees.append(Tree("srx1-%d-%s" % (s + 1, kind), kind, chan))
             chan += TREE_CHANNELS[kind]
         if chan - (FIRST_SRX1_START + s * SRX1_STRIDE) > SRX1_STRIDE:
             sys.exit("Trees on one SRx1 need more than SRX1_STRIDE channels")
@@ -108,22 +131,33 @@ def build_layout(srx1_count):
 
 
 # --------------------------------------------------------------------------
-# FSEQ reading
+# ESEQ / FSEQ reading
 # --------------------------------------------------------------------------
+
+ESEQ_V1_HEADER = 20
+ESEQ_V1_STEP_MS = 50
 
 def _u24(b, o):
     return b[o] | (b[o + 1] << 8) | (b[o + 2] << 16)
 
 
 class FseqFile:
-    """Header and block index of a v1 or v2 fseq.  Frame data is read lazily."""
+    """Header and block index of an eseq or fseq.  Frame data is read lazily.
+
+    model_start / model_channels describe the channels in each frame: for an
+    eseq that is the one exported model (frame offset 0 is its first channel).
+    """
 
     def __init__(self, path):
         self.path = path
+        self.name = os.path.splitext(os.path.basename(path))[0]
         with open(path, "rb") as f:
             head = f.read(32)
+            if head[:4] == b"ESEQ" and len(head) >= ESEQ_V1_HEADER:
+                self._init_eseq_v1(f, head)
+                return
             if len(head) < 28 or head[:4] not in (b"PSEQ", b"FSEQ"):
-                raise ValueError("%s: not an fseq file" % path)
+                raise ValueError("%s: not an eseq/fseq file" % path)
             self.data_offset = struct.unpack_from("<H", head, 4)[0]
             self.minor, self.major = head[6], head[7]
             self.frame_size = struct.unpack_from("<I", head, 10)[0]
@@ -147,7 +181,7 @@ class FseqFile:
         self.compression = header[20] & 0x0F
         if self.compression not in (COMPRESSION_NONE, COMPRESSION_ZSTD, COMPRESSION_ZLIB):
             raise ValueError("%s: unknown compression type %d" % (path, self.compression))
-        if self.compression == COMPRESSION_ZSTD and zstandard is None:
+        if self.compression == COMPRESSION_ZSTD and not HAVE_ZSTD:
             raise SystemExit("%s is zstd compressed; install it with: pip3 install zstandard" % path)
         num_blocks = ((header[20] & 0xF0) << 4) | header[21]
         num_ranges = header[22]
@@ -170,21 +204,27 @@ class FseqFile:
         if self.compression != COMPRESSION_NONE and not self.blocks:
             # Corrupt or odd file; treat all channel data as one block.
             self.blocks.append((0, self.data_offset, file_size - self.data_offset))
+        self.model_start = self.ranges[0][0] + 1
+        self.model_channels = sum(n for _, n, _ in self.ranges)
+
+    def _init_eseq_v1(self, f, head):
+        """Uncompressed xLights/FPP effect sequence: 20 byte header, then
+        frames of step_size bytes holding one model's channels."""
+        self.major, self.minor = 1, 0
+        self.data_offset = ESEQ_V1_HEADER
+        self.frame_size = struct.unpack_from("<I", head, 8)[0]       # padded to 4
+        self.model_start = struct.unpack_from("<I", head, 12)[0]     # 1-based
+        self.model_channels = struct.unpack_from("<I", head, 16)[0]
+        self.step_ms = ESEQ_V1_STEP_MS
+        f.seek(0, os.SEEK_END)
+        self.num_frames = (f.tell() - ESEQ_V1_HEADER) // max(1, self.frame_size)
+        self.compression = COMPRESSION_NONE
+        self.blocks = []
+        self.ranges = [(self.model_start - 1, self.model_channels, 0)]
 
     @property
     def duration_s(self):
         return self.num_frames * self.step_ms / 1000.0
-
-    def copy_plan(self, src_start0, count):
-        """Slices (frame_offset, dest_offset, length) that pull channels
-        src_start0..src_start0+count-1 out of a frame of this file."""
-        plan = []
-        lo, hi = src_start0, src_start0 + count
-        for start, n, in_frame in self.ranges:
-            a, b = max(lo, start), min(hi, start + n)
-            if a < b:
-                plan.append((in_frame + a - start, a - lo, b - a))
-        return plan
 
 
 class FrameCursor:
@@ -212,9 +252,7 @@ class FrameCursor:
             self.fh.seek(off)
             raw = self.fh.read(length)
             if fs.compression == COMPRESSION_ZSTD:
-                reader = zstandard.ZstdDecompressor().stream_reader(
-                    io.BytesIO(raw), read_across_frames=True)
-                self.block_data = reader.read()
+                self.block_data = zstd_decompress(raw)
             else:
                 self.block_data = zlib.decompress(raw)
             self.block_idx, self.block_first = idx, first
@@ -254,7 +292,9 @@ def plan_show(trees, pools, total_frames, step_ms, rng):
     avoid the same source sequence playing on two trees at the same moment."""
     min_f = max(1, int(round(SEGMENT_MIN_S * 1000 / step_ms)))
     max_f = max(min_f, int(round(SEGMENT_MAX_S * 1000 / step_ms)))
-    playing = {}                            # seq path -> frame its last use ends
+    # Keyed by sequence name, so e.g. the large and medium renders of one
+    # sequence don't play at the same moment on different trees.
+    playing = {}                            # seq name -> frame its last use ends
     recent = {t.name: [] for t in trees}
     plan = {t.name: [] for t in trees}
     heap = [(0, i) for i in range(len(trees))]
@@ -266,8 +306,8 @@ def plan_show(trees, pools, total_frames, step_ms, rng):
         pool = pools[tree.kind]
         hist = recent[tree.name][-min(RECENT_HISTORY, len(pool) - 1):] if len(pool) > 1 else []
         busy = {p for p, end in playing.items() if end > now}
-        choices = ([s for s in pool if s.path not in busy and s.path not in hist]
-                   or [s for s in pool if s.path not in hist]
+        choices = ([s for s in pool if s.name not in busy and s.name not in hist]
+                   or [s for s in pool if s.name not in hist]
                    or pool)
         seq = rng.choice(choices)
         want = rng.randint(min_f, max_f)
@@ -276,8 +316,8 @@ def plan_show(trees, pools, total_frames, step_ms, rng):
         if RANDOM_SEGMENT_OFFSET and seq.num_frames > frames:
             src = rng.randint(0, seq.num_frames - frames)
         plan[tree.name].append(Segment(tree, seq, src, now, frames))
-        recent[tree.name].append(seq.path)
-        playing[seq.path] = max(playing.get(seq.path, 0), now + frames)
+        recent[tree.name].append(seq.name)
+        playing[seq.name] = max(playing.get(seq.name, 0), now + frames)
         heapq.heappush(heap, (now + frames, i))
     return plan
 
@@ -337,7 +377,7 @@ def write_fseq(path, trees, plan, total_frames, step_ms, compression, progress=T
     state = {}
     for t in trees:
         segs = plan[t.name]
-        state[t.name] = {"segs": segs, "i": -1, "end": 0, "cursor": None, "copies": None}
+        state[t.name] = {"segs": segs, "i": -1, "end": 0, "cursor": None}
 
     cursors = {}
 
@@ -353,12 +393,10 @@ def write_fseq(path, trees, plan, total_frames, step_ms, compression, progress=T
                 if key not in cursors:
                     cursors[key] = FrameCursor(seg.seq)
                 st["cursor"] = cursors[key]
-                st["copies"] = seg.seq.copy_plan(SOURCE_START[t.kind] - 1, t.channels)
             seg = st["seg"]
             src = st["cursor"].frame(seg.src_frame + f - seg.out_frame)
             base = dest[t.name]
-            for so, do, n in st["copies"]:
-                buf[base + do:base + do + n] = src[so:so + n]
+            buf[base:base + t.channels] = src[:t.channels]
         return buf
 
     table = []
@@ -371,12 +409,12 @@ def write_fseq(path, trees, plan, total_frames, step_ms, compression, progress=T
                     _progress(f, total_frames)
         else:
             bounds = block_starts + [total_frames]
-            cctx = zstandard.ZstdCompressor(level=ZSTD_LEVEL) if compression == COMPRESSION_ZSTD else None
+            use_zstd = compression == COMPRESSION_ZSTD
             for b in range(nblocks):
                 raw = bytearray()
                 for f in range(bounds[b], bounds[b + 1]):
                     raw += frame_bytes(f)
-                comp = cctx.compress(bytes(raw)) if cctx else zlib.compress(bytes(raw), ZLIB_LEVEL)
+                comp = zstd_compress(bytes(raw)) if use_zstd else zlib.compress(bytes(raw), ZLIB_LEVEL)
                 out.write(comp)
                 table.append((bounds[b], len(comp)))
                 if progress:
@@ -401,18 +439,16 @@ def _progress(done, total):
 # --------------------------------------------------------------------------
 
 def load_pool(directory, kind):
-    paths = sorted(glob.glob(os.path.join(directory, "*.fseq")))
+    paths = sorted(glob.glob(os.path.join(directory, "*.eseq")))
     if not paths:
-        sys.exit("No .fseq files in %s (the %s tree sequences)" % (directory, kind))
+        sys.exit("No .eseq files in %s (the %s tree sequences)" % (directory, kind))
     pool = []
-    src0 = SOURCE_START[kind] - 1
+    want = MODEL_CHANNELS[kind]
     for p in paths:
         fs = FseqFile(p)
-        covered = sum(n for _, _, n in fs.copy_plan(src0, TREE_CHANNELS[kind]))
-        if covered == 0:
-            sys.exit("%s has no channels in %d-%d; was it rendered with the %s tree at channel %d?"
-                     % (p, SOURCE_START[kind], SOURCE_START[kind] + TREE_CHANNELS[kind] - 1,
-                        kind, SOURCE_START[kind]))
+        if fs.model_channels != want:
+            sys.exit("%s has %d channels but a %s tree has %d; was it exported from the %s model?"
+                     % (p, fs.model_channels, kind, want, kind))
         pool.append(fs)
     return pool
 
@@ -421,30 +457,29 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[1],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--srx1", type=int, default=DEFAULT_SRX1_COUNT,
-                    help="number of SRx1 receivers (4 trees each), default %(default)s")
+                    help="number of SRx1 receivers (%d trees each), default %%(default)s"
+                    % len(TREE_SIZES))
     ap.add_argument("--minutes", type=float, default=DEFAULT_MINUTES,
                     help="show length in minutes, default %(default)s")
-    ap.add_argument("--large-dir", default=DEFAULT_LARGE_DIR,
-                    help="folder of large tree .fseq files, default %(default)s")
-    ap.add_argument("--small-dir", default=DEFAULT_SMALL_DIR,
-                    help="folder of small tree .fseq files, default %(default)s")
+    ap.add_argument("--eseq-dir", default=DEFAULT_ESEQ_DIR,
+                    help="folder holding large/, medium/ and small/ .eseq folders, "
+                    "default %(default)s")
     ap.add_argument("-o", "--output", default=DEFAULT_OUTPUT, help="default %(default)s")
     ap.add_argument("--seed", type=int, help="random seed, to rebuild the same show")
     ap.add_argument("--compression", choices=["zstd", "zlib", "none"],
-                    default="zstd" if zstandard else "zlib")
+                    default="zstd" if HAVE_ZSTD else "zlib")
     ap.add_argument("--dry-run", action="store_true", help="print the plan, write nothing")
     ap.add_argument("--quiet", action="store_true", help="don't print the plan or progress")
     args = ap.parse_args(argv)
 
-    if args.compression == "zstd" and zstandard is None:
+    if args.compression == "zstd" and not HAVE_ZSTD:
         sys.exit("zstd output needs: pip3 install zstandard  (or use --compression zlib)")
     compression = {"zstd": COMPRESSION_ZSTD, "zlib": COMPRESSION_ZLIB, "none": COMPRESSION_NONE}[args.compression]
 
     seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2 ** 31)
     rng = random.Random(seed)
 
-    pools = {"large": load_pool(args.large_dir, "large"),
-             "small": load_pool(args.small_dir, "small")}
+    pools = {kind: load_pool(os.path.join(args.eseq_dir, kind), kind) for kind in TREE_SIZES}
     steps = {fs.step_ms for pool in pools.values() for fs in pool}
     if len(steps) != 1:
         detail = ", ".join("%s=%dms" % (os.path.basename(fs.path), fs.step_ms)
@@ -457,15 +492,14 @@ def main(argv=None):
     plan = plan_show(trees, pools, total_frames, step_ms, rng)
 
     say = (lambda *a: None) if args.quiet else print
-    say("Seed %d, %d trees, %d large + %d small sequences, %d ms frames, %d frames (%.1f min)"
-          % (seed, len(trees), len(pools["large"]), len(pools["small"]), step_ms,
-             total_frames, total_frames * step_ms / 60000.0))
+    say("Seed %d, %d trees, sequences: %s, %d ms frames, %d frames (%.1f min)"
+        % (seed, len(trees), ", ".join("%d %s" % (len(pools[k]), k) for k in TREE_SIZES),
+           step_ms, total_frames, total_frames * step_ms / 60000.0))
     for t in trees:
         segs = plan[t.name]
         say("  %-16s ch %5d-%5d  %d segments: %s" % (
             t.name, t.start, t.start + t.channels - 1, len(segs),
-            ", ".join("%s(%ds)" % (os.path.splitext(os.path.basename(s.seq.path))[0],
-                                   round(s.frames * step_ms / 1000)) for s in segs)))
+            ", ".join("%s(%ds)" % (s.seq.name, round(s.frames * step_ms / 1000)) for s in segs)))
     if args.dry_run:
         return 0
 
@@ -475,7 +509,7 @@ def main(argv=None):
         "seed": seed, "step_ms": step_ms, "frames": total_frames, "srx1": args.srx1,
         "trees": [{
             "name": t.name, "kind": t.kind, "start_channel": t.start, "channels": t.channels,
-            "segments": [{"sequence": os.path.basename(s.seq.path),
+            "segments": [{"sequence": os.path.relpath(s.seq.path, args.eseq_dir),
                           "start_s": s.out_frame * step_ms / 1000.0,
                           "length_s": s.frames * step_ms / 1000.0,
                           "source_offset_s": s.src_frame * step_ms / 1000.0}

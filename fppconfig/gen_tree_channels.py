@@ -5,10 +5,13 @@ Generate FPP channel-output configs for the mini pixel tree setup.
 Physical setup
 --------------
 Each controller differential connector drives one Falcon SRx1 smart receiver.
-Each SRx1 has four trees, one per receiver port:
-    port 1: LARGE tree, ports 2-4: SMALL trees.
+Each SRx1 has three trees, one per receiver port:
+    port 1: LARGE  tree, 24 strands x 38 pixels
+    port 2: MEDIUM tree, 20 strands x 26 pixels
+    port 3: SMALL  tree, 16 strands x 18 pixels
+    port 4: unused
 
-Every tree is 24 vertical strands of seed pixels wired zigzag:
+Every tree is vertical strands of seed pixels wired zigzag:
     strand 1 goes up, strand 2 comes down, strand 3 goes up, ...
 with TOP_NULLS between an up strand and the next down strand, BOTTOM_NULLS
 between a down strand and the next up strand, and LEAD_NULLS before the
@@ -22,9 +25,9 @@ string, down strands are "reverse", and the nulls are nullNodes/endNulls.
 Channel layout (1-based, as shown in xLights / the FPP UI)
 --------------------------------------------------------
     SRx1 n (0-based) starts at FIRST_CHANNEL + n * SRX1_STRIDE
-    trees within an SRx1 are packed: LARGE (3000), SMALL (2500) x 3
-    => SRx1 #1: 10000 large, 13000 / 15500 / 18000 small
-       SRx1 #2: 30000 large, 33000 / 35500 / 38000 small, ...
+    trees within an SRx1 are packed: LARGE (3000), MEDIUM (2500), SMALL (2500)
+    => SRx1 #1: 10000 large, 13000 medium, 15500 small
+       SRx1 #2: 30000 large, 33000 medium, 35500 small, ...
 
 FPP's JSON stores virtual-string startChannel 0-based, so channel 10000 is
 written as 9999.
@@ -52,15 +55,22 @@ import sys
 # ---------------------------------------------------------------------------
 
 # Tree geometry. pixels = active pixels per strand (as modeled in xLights).
+# channels = channels reserved for the tree in the SRx1's block.
 TREE_TYPES = {
-    "large": dict(strands=24, pixels=38, top_nulls=2, bottom_nulls=6,
-                  lead_nulls=2, channels=3000),
-    "small": dict(strands=24, pixels=26, top_nulls=2, bottom_nulls=4,
-                  lead_nulls=3, channels=2500),
+    "large":  dict(strands=24, pixels=38, top_nulls=2, bottom_nulls=6,
+                   lead_nulls=2, channels=3000),
+    # the former "small" tree, cut from 24 to 20 strands
+    "medium": dict(strands=20, pixels=26, top_nulls=2, bottom_nulls=4,
+                   lead_nulls=3, channels=2500),
+    # TODO: nulls are a guess (copied from medium); set them once the
+    # small tree is built.
+    "small":  dict(strands=16, pixels=18, top_nulls=2, bottom_nulls=4,
+                   lead_nulls=3, channels=2500),
 }
 
 # Trees on each SRx1, in receiver-port order (and channel order).
-SRX1_TREES = ["large", "small", "small", "small"]
+SRX1_TREES = ["large", "medium", "small"]
+TREE_LETTER = {"large": "L", "medium": "M", "small": "S"}
 
 FIRST_CHANNEL = 10000      # 1-based channel of SRx1 #1's first tree
 SRX1_STRIDE = 20000        # channel spacing between SRx1s
@@ -88,7 +98,7 @@ BOARDS = {
         template=os.path.join(HERE, "k64_channelOutputs-orig.json"),
         section="bbb_strings",
         raw_name="co-bbbStrings.json",
-        # 0-based port where each SRx1's 4 receiver ports start
+        # 0-based port where each SRx1's receiver ports start
         # (differential connector k = ports 4k..4k+3)
         srx1_ports=[0, 4, 8, 12],
         diff_type=K64_DIFF_TYPE,
@@ -163,8 +173,8 @@ def srx1_layout(n):
     """[(name, kind, first_channel)] for SRx1 n (0-based)."""
     ch = FIRST_CHANNEL + n * SRX1_STRIDE
     trees = []
-    for i, kind in enumerate(SRX1_TREES):
-        name = f"R{n + 1}{'L' if kind == 'large' else 'S' + str(i)}"
+    for kind in SRX1_TREES:
+        name = f"R{n + 1}{TREE_LETTER[kind]}"
         trees.append((name, kind, ch))
         ch += TREE_TYPES[kind]["channels"]
     end = ch - 1
@@ -206,7 +216,7 @@ def build(board, num_srx1):
                 for k in SMART_RECEIVER_KEYS:
                     p[k] = []
             summary.append(f"  port {base + i + 1:2d}  SRx1 #{n + 1} {name:6s} "
-                           f"{kind:5s}  ch {ch}-{ch + TREE_TYPES[kind]['channels'] - 1}")
+                           f"{kind:6s}  ch {ch}-{ch + TREE_TYPES[kind]['channels'] - 1}")
 
     for port0, ch, pixels in cfg["native_test_strings"]:
         by_num[port0]["virtualStrings"] = [vstring(f"test {port0 + 1}", ch - 1, pixels)]

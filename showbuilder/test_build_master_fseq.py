@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Self-test: make fake per-tree sequences, build a master, read it back and
-check every tree's channels against the plan.  Run: python3 test_build_master_fseq.py"""
+"""Self-test: make fake per-tree-size eseq files, build a master, read it back
+and check every tree's channels against the plan.
+Run: python3 test_build_master_fseq.py"""
 
 import json
 import os
@@ -15,6 +16,16 @@ import build_master_fseq as bm  # noqa: E402
 
 def value(file_id, frame, chan):
     return (file_id * 37 + frame * 3 + chan) % 251
+
+
+def make_eseq_v1(path, file_id, start, count, frames):
+    """Old uncompressed xLights ESEQ: 20 byte header, frames padded to 4."""
+    step = (count + 3) & ~3
+    with open(path, "wb") as f:
+        f.write(b"ESEQ" + bytes([1, 0, 0, 0]) + struct.pack("<III", step, start + 1, count))
+        for i in range(frames):
+            fr = bytes(value(file_id, i, start + c) for c in range(count))
+            f.write(fr + bytes(step - count))
 
 
 def make_fseq(path, file_id, ranges, frames, step_ms, compression, per_block=7):
@@ -59,8 +70,7 @@ def make_fseq(path, file_id, ranges, frames, step_ms, compression, per_block=7):
             raw = b"".join(frame(i) for i in range(s, min(frames, s + per_block)))
             if compression == bm.COMPRESSION_ZSTD:
                 # streamed like xLights: no content size in the frame header
-                cobj = bm.zstandard.ZstdCompressor(write_content_size=False).compressobj()
-                comp = cobj.compress(raw) + cobj.flush()
+                comp = bm.zstd_compress(raw)
             else:
                 comp = zlib.compress(raw)
             f.write(comp)
@@ -75,54 +85,65 @@ def main():
     bm.SEGMENT_MIN_S, bm.SEGMENT_MAX_S = 1.0, 1.5
     step = 50
     tmp = tempfile.mkdtemp()
-    ld, sd = os.path.join(tmp, "large"), os.path.join(tmp, "small")
-    os.makedirs(ld)
-    os.makedirs(sd)
+    eseq = os.path.join(tmp, "eseq")
     files = {}
     fid = 0
-    first = bm.COMPRESSION_ZSTD if bm.zstandard else bm.COMPRESSION_ZLIB
-    kinds = [first, bm.COMPRESSION_ZLIB, bm.COMPRESSION_NONE]
-    for i in range(4):
-        fid += 1
-        p = os.path.join(ld, "L%d.fseq" % i)
-        # large: some full-range files, some sparse covering only the model (2736 ch)
-        ranges = [(0, 13000)] if i % 2 == 0 else [(9999, 2736)]
-        make_fseq(p, fid, ranges, 40 + i * 5, step, kinds[i % 3])
-        files[os.path.basename(p)] = (fid, ranges)
-    for i in range(5):
-        fid += 1
-        p = os.path.join(sd, "S%d.fseq" % i)
-        ranges = [(0, 15500)] if i % 2 == 0 else [(12999, 1872), (20000, 10)]
-        make_fseq(p, fid, ranges, 35 + i * 4, step, kinds[i % 3])
-        files[os.path.basename(p)] = (fid, ranges)
+    first = bm.COMPRESSION_ZSTD if bm.HAVE_ZSTD else bm.COMPRESSION_ZLIB
+    kinds = [first, bm.COMPRESSION_ZLIB, bm.COMPRESSION_NONE, "v1"]
+    # Wherever the model sat in the xLights layout, the eseq holds just its channels.
+    xl_start = {"large": 9999, "medium": 1, "small": 40000}
+    for kind, count in (("large", 4), ("medium", 5), ("small", 3)):
+        d = os.path.join(eseq, kind)
+        os.makedirs(d)
+        n = bm.MODEL_CHANNELS[kind]
+        for i in range(count):
+            fid += 1
+            # same sequence names across sizes, like the Lua export makes
+            name = "song%d" % i
+            p = os.path.join(d, name + ".eseq")
+            frames = 35 + i * 5
+            comp = kinds[(i + fid) % len(kinds)]
+            if comp == "v1":
+                make_eseq_v1(p, fid, xl_start[kind], n, frames)
+            else:
+                make_fseq(p, fid, [(xl_start[kind], n)], frames, step, comp)
+            files[os.path.relpath(p, eseq)] = (fid, xl_start[kind])
 
-    for srx1, comp in ((1, "zstd" if bm.zstandard else "zlib"), (2, "zlib"), (4, "none")):
+    # A wrong-size model is refused.
+    bad = os.path.join(tmp, "bad")
+    os.makedirs(os.path.join(bad, "large"))
+    make_fseq(os.path.join(bad, "large", "x.eseq"), 99, [(0, 100)], 10, step, 0)
+    try:
+        bm.load_pool(os.path.join(bad, "large"), "large")
+        raise AssertionError("wrong-size eseq accepted")
+    except SystemExit:
+        pass
+
+    for srx1, comp in ((1, "zstd" if bm.HAVE_ZSTD else "zlib"), (2, "zlib"), (4, "none")):
         out = os.path.join(tmp, "master_%d_%s.fseq" % (srx1, comp))
-        rc = bm.main(["--srx1", str(srx1), "--minutes", str(10 / 60.0), "--large-dir", ld,
-                      "--small-dir", sd, "-o", out, "--seed", "7", "--compression", comp, "--quiet"])
+        rc = bm.main(["--srx1", str(srx1), "--minutes", str(10 / 60.0), "--eseq-dir", eseq,
+                      "-o", out, "--seed", "7", "--compression", comp, "--quiet"])
         assert rc == 0
         plan = json.load(open(os.path.splitext(out)[0] + ".plan.json"))
         m = bm.FseqFile(out)
         assert m.num_frames == 200 and m.step_ms == step, (m.num_frames, m.step_ms)
-        assert len(m.ranges) == 4 * srx1
+        assert len(m.ranges) == len(bm.TREE_SIZES) * srx1
         cur = bm.FrameCursor(m)
         checked = 0
         for t in plan["trees"]:
-            src0 = bm.SOURCE_START[t["kind"]] - 1
             dst = [r for r in m.ranges if r[0] == t["start_channel"] - 1][0]
-            assert dst[1] == t["channels"]
+            assert dst[1] == t["channels"] == bm.MODEL_CHANNELS[t["kind"]]
             covered = 0
             for seg in t["segments"]:
-                fid, ranges = files[seg["sequence"]]
+                assert seg["sequence"].startswith(t["kind"] + os.sep), seg
+                fid, src0 = files[seg["sequence"]]
                 o0 = round(seg["start_s"] * 1000 / step)
                 n = round(seg["length_s"] * 1000 / step)
                 s0 = round(seg["source_offset_s"] * 1000 / step)
                 for k in range(n):
                     fr = cur.frame(o0 + k)
                     for c in range(0, t["channels"], 7):
-                        a = src0 + c
-                        inside = any(s <= a < s + cnt for s, cnt in ranges)
-                        want = value(fid, s0 + k, a) if inside else 0
+                        want = value(fid, s0 + k, src0 + c)
                         got = fr[dst[2] + c]
                         assert got == want, (t["name"], seg, k, c, got, want)
                         checked += 1
